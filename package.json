@@ -1,0 +1,9 @@
+{
+  "name": "routine-tracker",
+  "version": "1.0.0",
+  "description": "Mobile-first multi-user daily routine tracker",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=22.5" },
+  "license": "MIT"
+}
