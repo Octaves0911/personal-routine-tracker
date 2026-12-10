@@ -544,6 +544,7 @@ function entryText(e) {
   const wu = state.user.weight_unit;
   let main, sub = x.note || '';
   if (t.kind === 'expense') main = `${cur()}${num(e.value)} · ${e.label}`;
+  else if (t.kind === 'workout' && x.cardio) { main = `${e.label} — ${num(x.amount)} ${x.unit === 'min' ? 'min' : x.amount === 1 ? 'time' : 'times'}`; }
   else if (t.kind === 'workout') { main = `${e.label} — ${setSummary(e, wu)}`; }
   else if (t.kind === 'learning') { main = `${e.label || 'Learning'} — ${num(e.value)} h`; sub = x.notes || ''; }
   else if (t.kind === 'habit') main = 'Done';
@@ -558,9 +559,10 @@ function entryRow(e) {
 }
 
 // ---------- LOG SHEETS ----------
-function openLog(t) {
+function openLog(t, mode) {
   if (t.kind === 'habit') return toggleHabit(t, entriesFor(t.id, state.date));
-  const title = `${t.icon} Log ${t.name.toLowerCase()}`;
+  const cardio = t.kind === 'workout' && mode === 'cardio';
+  const title = cardio ? '🏃 Log cardio' : `${t.icon} Log ${t.name.toLowerCase()}`;
   openSheet(title, (body, close) => {
     const err = h('div', { class: 'err' });
     let saving = false;
@@ -607,7 +609,33 @@ function openLog(t) {
       setTimeout(() => amt.focus(), 120);
     }
 
-    if (t.kind === 'workout') {
+    if (cardio) {
+      const machine = h('input', { type: 'text', maxlength: '60', placeholder: 'e.g. Treadmill, Cycle, Rowing machine', list: 'machines', autocomplete: 'off' });
+      const dl = h('datalist', { id: 'machines' });
+      let unit = 'min', past = [];
+      const amt = h('input', { type: 'number', inputmode: 'decimal', step: 'any', min: '0', placeholder: '20' });
+      const unitBox = h('div', {});
+      const drawUnit = () => unitBox.replaceChildren(seg([['min', 'Minutes'], ['count', 'Count']], unit, (v) => { unit = v; drawUnit(); }));
+      drawUnit();
+      api('GET', `/api/entries?from=${addDays(todayS(), -90)}&to=${todayS()}&tracker=${t.id}`).then((d) => {
+        past = d.entries.filter((e) => e.extra?.cardio);
+        const names = [...new Set([...past].reverse().map((e) => e.label))];
+        dl.replaceChildren(...names.map((n) => h('option', { value: n })));
+      }).catch(() => {});
+      machine.addEventListener('change', () => { // reuse the unit you last used on this machine
+        const last = [...past].reverse().find((e) => e.label.toLowerCase() === machine.value.trim().toLowerCase());
+        if (last) { unit = last.extra.unit; amt.value = last.extra.amount; drawUnit(); }
+      });
+      body.append(field('Machine / activity', machine), dl,
+        field('Measured in', unitBox), field('Amount (minutes or count)', amt), field('Note', noteInp), err,
+        h('button', { class: 'btn block', onclick: () => {
+          const name = machine.value.trim(), a = Number(amt.value);
+          if (!name) { err.textContent = 'Enter the machine you used.'; return; }
+          if (!(a > 0)) { err.textContent = 'Enter how long (or how many).'; return; }
+          save({ value: 1, label: name, extra: { cardio: true, amount: a, unit, note: noteInp.value } });
+        } }, 'Add cardio'));
+      setTimeout(() => machine.focus(), 120);
+    } else if (t.kind === 'workout') {
       const wu = state.user.weight_unit;
       // one row per set, each with its own reps and weight
       let rows = [{ reps: '', weight: '' }];
@@ -721,9 +749,10 @@ function drawGym(gt, all) {
   const byDate = new Map();
   for (const e of all) { if (!byDate.has(e.date)) byDate.set(e.date, []); byDate.get(e.date).push(e); }
   const weekDates = Array.from({ length: 7 }, (_, i) => addDays(ws, i));
-  const weekSets = sum(weekDates.map((x) => sum((byDate.get(x) || []).map((e) => Number(e.extra.sets || e.value)))));
+  const weekSets = sum(weekDates.map((x) => sum((byDate.get(x) || []).filter((e) => !e.extra.cardio).map((e) => Number(e.extra.sets || e.value)))));
   const weekDays = weekDates.filter((x) => byDate.has(x)).length;
-  const dayEntries = byDate.get(state.date) || [];
+  const dayAll = byDate.get(state.date) || [];
+  const dayEntries = dayAll.filter((e) => !e.extra.cardio), dayCardio = dayAll.filter((e) => e.extra.cardio);
   const shell = h('div', { class: 'shell' });
 
   shell.append(h('div', { class: 'top' }, h('div', {}, h('h1', {}, '🏋️ Gym'), h('div', { class: 'sub' }, 'Workouts, records & goals')),
@@ -759,8 +788,13 @@ function drawGym(gt, all) {
   const groups = group(dayEntries, (e) => e.label, (e) => Number(e.extra.sets || e.value));
   shell.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:6px' }, h('h2', { class: 'grow', style: 'margin:0' }, isToday ? 'Today’s workout' : 'Workout'),
     dayEntries.length > 0 && h('span', { class: 'badge' }, plural(sum(groups.map((x) => x.total)), 'set'))),
-    dayEntries.length ? [...dayEntries].reverse().map((e) => entryRow(e)) : h('div', { class: 'empty' }, isToday ? 'No workout logged yet today.' : 'Rest day.'),
+    dayEntries.length ? [...dayEntries].reverse().map((e) => entryRow(e)) : h('div', { class: 'empty' }, dayCardio.length ? 'No strength exercises yet.' : isToday ? 'No workout logged yet today.' : 'Rest day.'),
     h('button', { class: 'btn block', style: 'margin-top:10px', onclick: () => openLog(gt) }, '+ Add exercise')));
+  const cardioMin = sum(dayCardio.filter((e) => e.extra.unit === 'min').map((e) => Number(e.extra.amount)));
+  shell.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:6px' }, h('h2', { class: 'grow', style: 'margin:0' }, '🏃 Cardio'),
+    cardioMin > 0 && h('span', { class: 'badge' }, `${num(cardioMin)} min`)),
+    dayCardio.length ? [...dayCardio].reverse().map((e) => entryRow(e)) : h('div', { class: 'empty' }, 'No cardio logged.'),
+    h('button', { class: 'btn block', style: 'margin-top:10px', onclick: () => openLog(gt, 'cardio') }, '+ Add cardio')));
 
   // goals
   const gDays = gymGoal('weekly_days'), gSets = gymGoal('weekly_sets');
@@ -795,7 +829,7 @@ function drawGym(gt, all) {
 
   // exercises & PRs
   const ex = new Map();
-  for (const e of all) {
+  for (const e of all.filter((x) => !x.extra.cardio)) {
     const k = e.label; const o = ex.get(k) || { name: k, last: '', max: 0, maxReps: 0, days: new Set() };
     o.days.add(e.date); if (e.date > o.last) o.last = e.date;
     for (const s of setsOf(e)) { if (s.weight > o.max) { o.max = s.weight; o.maxReps = s.reps; } }
@@ -1200,14 +1234,23 @@ function insightCard(t, a) {
   }
   if (t.kind === 'workout' && a.mine.length) {
     const wu = state.user.weight_unit;
-    const g = group(a.mine, (e) => e.label, (e) => Number(e.extra.sets || e.value));
+    const strength = a.mine.filter((e) => !e.extra.cardio), cardios = a.mine.filter((e) => e.extra.cardio);
+    const g = group(strength, (e) => e.label, (e) => Number(e.extra.sets || e.value));
     card.append(h('h3', { class: 's' }, 'By exercise'));
     for (const x of g) {
-      const es = a.mine.filter((e) => e.label === x.key);
+      const es = strength.filter((e) => e.label === x.key);
       const maxW = Math.max(0, ...es.map(entryMaxW));
       const vol = sum(es.map(entryVolume));
       card.append(h('div', { class: 'hbar' }, h('div', { class: 'l' }, h('b', {}, x.key), h('span', {}, `${x.days.size} day${x.days.size > 1 ? 's' : ''} · ${x.total} sets`)),
         h('div', { class: 'note' }, [maxW ? `Max ${num(maxW)} ${wu}` : 'Bodyweight', vol ? `Volume ${num(vol)} ${wu}` : ''].filter(Boolean).join(' · '))));
+    }
+    if (cardios.length) {
+      card.append(h('h3', { class: 's' }, 'Cardio'));
+      for (const m of [...new Set(cardios.map((e) => e.label))]) {
+        const es = cardios.filter((e) => e.label === m), mins = sum(es.filter((e) => e.extra.unit === 'min').map((e) => Number(e.extra.amount))), cnt = sum(es.filter((e) => e.extra.unit !== 'min').map((e) => Number(e.extra.amount)));
+        card.append(h('div', { class: 'hbar' }, h('div', { class: 'l' }, h('b', {}, m), h('span', {}, `${new Set(es.map((e) => e.date)).size} days`)),
+          h('div', { class: 'note' }, [mins ? `${num(mins)} min total` : '', cnt ? `${num(cnt)} count total` : ''].filter(Boolean).join(' · '))));
+      }
     }
   }
   if (t.kind === 'learning' && a.mine.length) {
