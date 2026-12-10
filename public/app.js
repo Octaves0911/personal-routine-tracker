@@ -102,19 +102,28 @@ function seg(options, value, onChange) {
 }
 
 // chip picker with inline "+ New"
-function picker(options, selected, newText, onChange, subFn) {
+function picker(options, selected, newText, onChange, subFn, searchable) {
   let sel = selected || '', adding = false, pending = null;
   const opts = [...options];
   const box = h('div', { class: 'chips' });
+  let q = '';
+  const search = h('input', { type: 'search', class: 'pick-search', placeholder: 'Search…', autocomplete: 'off', 'aria-label': 'Search' });
+  const wrap = h('div', {}, box);
   const draw = () => {
     box.replaceChildren();
-    opts.forEach((o) => {
+    const useSearch = searchable && opts.length >= 6;
+    if (useSearch) { search.placeholder = `Search ${opts.length} saved…`; box.classList.add('scroll'); if (!search.isConnected) wrap.insertBefore(search, box); }
+    else { search.remove(); box.classList.remove('scroll'); q = ''; }
+    const needle = useSearch ? q.trim().toLowerCase() : '';
+    const shown = opts.filter((o) => !needle || o.toLowerCase().includes(needle) || o === sel);
+    if (needle && shown.length === (sel ? 1 : 0)) box.append(h('span', { class: 'note', style: 'padding:6px 2px' }, `No other saved match for “${q.trim()}”.`));
+    shown.forEach((o) => {
       const sub = subFn ? subFn(o) : null;
       box.append(h('button', { type: 'button', class: 'chip' + (o === sel ? ' on' : '') + (sub ? ' two-line' : ''), onclick: () => { sel = o; draw(); onChange && onChange(o); } },
         o, sub && h('small', { class: sub.cls || '' }, sub.text)));
     });
     if (!adding) {
-      box.append(h('button', { type: 'button', class: 'chip add', onclick: () => { adding = true; draw(); box.querySelector('input').focus(); } }, newText));
+      box.append(h('button', { type: 'button', class: 'chip add', onclick: () => { const pre = q.trim(); adding = true; draw(); const i = box.querySelector('input'); if (pre && !opts.some((o) => o.toLowerCase() === pre.toLowerCase())) i.value = pre; i.focus(); } }, newText));
     } else {
       const inp = h('input', { type: 'text', maxlength: '40', placeholder: 'Name…', style: 'flex:1;min-width:140px' });
       pending = inp;
@@ -128,10 +137,11 @@ function picker(options, selected, newText, onChange, subFn) {
       box.append(inp, h('button', { type: 'button', class: 'btn sm', onclick: commit }, 'Add'));
     }
   };
+  search.addEventListener('input', () => { q = search.value; draw(); });
   draw();
   // a name typed in the "new" box but not yet confirmed with Add still counts when the form is saved
   const get = () => { if (adding && pending && pending.value.trim()) { const v = pending.value.trim(), ex = opts.find((o) => o.toLowerCase() === v.toLowerCase()); if (!ex) opts.push(v); sel = ex || v; adding = false; pending = null; draw(); onChange && onChange(sel); } return sel; };
-  return { node: box, get, set: (v) => { sel = v; draw(); } };
+  return { node: wrap, get, set: (v) => { sel = v; draw(); } };
 }
 
 // ---------- auth ----------
@@ -659,7 +669,7 @@ function openLog(t, mode) {
         const last = [...recent].reverse().find((e) => e.label.toLowerCase() === name.toLowerCase());
         if (last) { rows = setsOf(last).map((s) => ({ reps: s.reps || '', weight: s.weight || '' })); drawSets(); }
       };
-      const pk = picker(t.options, '', '+ New exercise', prefill);
+      const pk = picker(t.options, '', '+ New exercise', prefill, null, true);
       body.append(field('Exercise', pk.node),
         t.options.length ? null : h('p', { class: 'note', style: 'margin:-8px 0 12px' }, 'No exercises yet — tap “+ New exercise” and type what you did. It will be saved for next time.'),
         h('div', { class: 'field' }, h('span', {}, 'Sets'), setBox),
@@ -836,14 +846,21 @@ function drawGym(gt, all) {
     ex.set(k, o);
   }
   const list = [...ex.values()].sort((a, b) => (a.last < b.last ? 1 : -1));
-  shell.append(h('div', { class: 'card' }, h('h2', {}, 'Exercises & records'),
-    list.length ? list.map((o) => {
+  const recBox = h('div', {});
+  const drawRec = (needle) => {
+    const n = needle.trim().toLowerCase(), rows = list.filter((o) => !n || o.name.toLowerCase().includes(n));
+    recBox.replaceChildren(...(rows.length ? rows.map(recRow) : [h('div', { class: 'empty' }, list.length ? 'No exercise matches.' : 'Log your first exercise to see records here.')]));
+  };
+  const recRow = (o) => {
       const ago = diffDays(o.last, todayS());
       const g = gymGoal('exercise_weight', o.name);
       return h('div', { class: 'entry' }, h('div', { class: 'grow' }, h('div', { class: 't' }, h('b', {}, o.name)),
         h('div', { class: 'n' }, [o.max ? `PR ${num(o.max)} ${wu}${o.maxReps ? ' × ' + o.maxReps : ''}` : 'Bodyweight', `${o.days.size} session${o.days.size > 1 ? 's' : ''}`, ago === 0 ? 'today' : ago === 1 ? 'yesterday' : `${ago} days ago`].join(' · '))),
         !g && o.max > 0 && h('button', { class: 'btn sec sm', onclick: () => exerciseGoalQuick(o) }, '🎯 Goal'), g && h('span', { class: 'badge' }, `→ ${num(g)} ${wu}`));
-    }) : h('div', { class: 'empty' }, 'Log your first exercise to see records here.')));
+  };
+  const recSearch = list.length >= 6 ? h('input', { type: 'search', class: 'pick-search', placeholder: `Search ${list.length} exercises…`, autocomplete: 'off', oninput: (e) => drawRec(e.target.value) }) : null;
+  drawRec('');
+  shell.append(h('div', { class: 'card' }, h('h2', {}, 'Exercises & records'), recSearch, recBox));
   app.replaceChildren(shell);
 }
 
