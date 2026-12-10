@@ -554,6 +554,7 @@ function entryText(e) {
   const wu = state.user.weight_unit;
   let main, sub = x.note || '';
   if (t.kind === 'expense') main = `${cur()}${num(e.value)} · ${e.label}`;
+  else if (t.kind === 'workout' && x.stretch) { main = e.label; sub = x.stretch === 'pre' ? 'Pre-workout' : 'Post-workout'; }
   else if (t.kind === 'workout' && x.cardio) { main = `${e.label} — ${num(x.amount)} ${x.unit === 'min' ? 'min' : x.amount === 1 ? 'time' : 'times'}`; }
   else if (t.kind === 'workout') { main = `${e.label} — ${setSummary(e, wu)}`; }
   else if (t.kind === 'learning') { main = `${e.label || 'Learning'} — ${num(e.value)} h`; sub = x.notes || ''; }
@@ -572,7 +573,8 @@ function entryRow(e) {
 function openLog(t, mode) {
   if (t.kind === 'habit') return toggleHabit(t, entriesFor(t.id, state.date));
   const cardio = t.kind === 'workout' && mode === 'cardio';
-  const title = cardio ? '🏃 Log cardio' : `${t.icon} Log ${t.name.toLowerCase()}`;
+  const stretch = t.kind === 'workout' && (mode === 'pre' || mode === 'post') ? mode : null;
+  const title = stretch ? (stretch === 'pre' ? '🔥 Pre-workout stretch' : '🧘 Post-workout stretch') : cardio ? '🏃 Log cardio' : `${t.icon} Log ${t.name.toLowerCase()}`;
   openSheet(title, (body, close) => {
     const err = h('div', { class: 'err' });
     let saving = false;
@@ -619,7 +621,18 @@ function openLog(t, mode) {
       setTimeout(() => amt.focus(), 120);
     }
 
-    if (cardio) {
+    if (stretch) {
+      const nm = h('input', { type: 'text', maxlength: '60', placeholder: 'e.g. Hamstring stretch, Arm circles', autocomplete: 'off' });
+      const chipBox = h('div', { class: 'chips', style: 'margin:-4px 0 14px' });
+      api('GET', `/api/entries?from=${addDays(todayS(), -90)}&to=${todayS()}&tracker=${t.id}`).then((d) => {
+        const names = [...new Set([...d.entries].reverse().filter((e) => e.extra?.stretch === stretch).map((e) => e.label))].slice(0, 12);
+        chipBox.replaceChildren(...names.map((n) => h('button', { type: 'button', class: 'chip', onclick: () => { nm.value = n; } }, n)));
+      }).catch(() => {});
+      const go_ = () => { const v = nm.value.trim(); if (!v) { err.textContent = 'Enter the name of the stretch.'; return; } save({ value: 1, label: v, extra: { stretch } }); };
+      nm.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go_(); } });
+      body.append(field('Stretch / method', nm), chipBox, err, h('button', { class: 'btn block', onclick: go_ }, 'Add stretch'));
+      setTimeout(() => nm.focus(), 120);
+    } else if (cardio) {
       const machine = h('input', { type: 'text', maxlength: '60', placeholder: 'e.g. Treadmill, Cycle, Rowing machine', list: 'machines', autocomplete: 'off' });
       const dl = h('datalist', { id: 'machines' });
       let unit = 'min', past = [];
@@ -715,7 +728,7 @@ async function viewGym() {
     return;
   }
   const e = await api('GET', `/api/entries?from=${addDays(todayS(), -365)}&to=${todayS()}&tracker=${gt.id}`);
-  drawGym(gt, e.entries);
+  drawGym(gt, e.entries.filter((x) => !x.extra.stretch), e.entries.filter((x) => x.extra.stretch)); // stretching isn't a workout day
 }
 
 const gymGoal = (kind, ex = '') => state.gymGoals.find((g) => g.kind === kind && g.exercise === ex)?.target;
@@ -751,7 +764,7 @@ function goalRow(title, cur, target, fmt, cls) {
     h('div', { class: 'bar ' + (met ? 'met' : '') }, h('i', { style: `width:${pct}%` })), cls && h('div', { class: 'note' }, cls));
 }
 
-function drawGym(gt, all) {
+function drawGym(gt, all, stretches = []) {
   const wu = state.user.weight_unit;
   const isToday = state.date === todayS();
   const d = parseD(state.date);
@@ -764,6 +777,12 @@ function drawGym(gt, all) {
   const dayAll = byDate.get(state.date) || [];
   const dayEntries = dayAll.filter((e) => !e.extra.cardio), dayCardio = dayAll.filter((e) => e.extra.cardio);
   const shell = h('div', { class: 'shell' });
+  const stretchCard = (kind, title) => {
+    const es = stretches.filter((e) => e.date === state.date && e.extra.stretch === kind);
+    return h('div', { class: 'card' }, h('h2', { style: 'margin:0 0 6px' }, title),
+      es.length ? [...es].reverse().map((e) => entryRow(e)) : h('div', { class: 'empty' }, 'Nothing logged.'),
+      h('button', { class: 'btn sec block', style: 'margin-top:10px', onclick: () => openLog(gt, kind) }, '+ Add stretch'));
+  };
 
   shell.append(h('div', { class: 'top' }, h('div', {}, h('h1', {}, '🏋️ Gym'), h('div', { class: 'sub' }, 'Workouts, records & goals')),
     h('button', { class: 'btn sm', onclick: () => gymGoalsSheet(gt) }, '🎯 Goals')));
@@ -794,6 +813,7 @@ function drawGym(gt, all) {
       gs.best > 0 && h('span', { class: 'badge' }, `Best ${gs.best}`))));
   }
 
+  shell.append(stretchCard('pre', '🔥 Pre-workout stretching'));
   // session for selected day
   const groups = group(dayEntries, (e) => e.label, (e) => Number(e.extra.sets || e.value));
   shell.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:6px' }, h('h2', { class: 'grow', style: 'margin:0' }, isToday ? 'Today’s workout' : 'Workout'),
@@ -805,6 +825,7 @@ function drawGym(gt, all) {
     cardioMin > 0 && h('span', { class: 'badge' }, `${num(cardioMin)} min`)),
     dayCardio.length ? [...dayCardio].reverse().map((e) => entryRow(e)) : h('div', { class: 'empty' }, 'No cardio logged.'),
     h('button', { class: 'btn block', style: 'margin-top:10px', onclick: () => openLog(gt, 'cardio') }, '+ Add cardio')));
+  shell.append(stretchCard('post', '🧘 Post-workout stretching'));
 
   // goals
   const gDays = gymGoal('weekly_days'), gSets = gymGoal('weekly_sets');
@@ -1142,7 +1163,7 @@ function evalRes(t, total, current) {
 function analyze(t, entries, from, to) {
   const start = t.start_date > from ? t.start_date : from;
   const eff = start > to ? to : start;
-  const mine = entries.filter((e) => e.tracker_id === t.id && e.date >= eff);
+  const mine = entries.filter((e) => e.tracker_id === t.id && e.date >= eff && !e.extra?.stretch);
   const byDay = new Map();
   for (const e of mine) byDay.set(e.date, (byDay.get(e.date) || 0) + e.value);
   const days = diffDays(eff, to) + 1;

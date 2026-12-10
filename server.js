@@ -510,7 +510,7 @@ route('GET', '/api/streaks', (req, res, u, b, p, q) => {
   const gt = trackers.find((t) => t.kind === 'workout');
   if (gt) {
     const mask = gymMask(u.id);
-    const worked = new Set(db.prepare('SELECT DISTINCT date FROM entries WHERE tracker_id=?').all(gt.id).map((r) => r.date));
+    const worked = new Set(db.prepare('SELECT DISTINCT date FROM entries WHERE tracker_id=? AND json_extract(extra,\'$.stretch\') IS NULL').all(gt.id).map((r) => r.date));
     const from = addD(today, -730) > gt.start_date ? addD(today, -730) : gt.start_date;
     const st = [];
     for (let d = from; d <= today; d = addD(d, 1)) {
@@ -574,9 +574,15 @@ route('POST', '/api/entries', (req, res, u, b) => {
   for (const k of ['note', 'notes']) if (typeof extra[k] === 'string') clean[k] = extra[k].trim().slice(0, 500);
   for (const k of ['sets', 'reps', 'weight']) if (extra[k] != null && extra[k] !== '' && Number.isFinite(Number(extra[k]))) clean[k] = Number(extra[k]);
   if (b.time && TIME_RE.test(b.time)) clean.time = b.time;
-  // gym cardio: machine name (label) + an amount in minutes or a count
   let storedValue = value;
-  if (t.kind === 'workout' && extra.cardio) {
+  // stretching: just a name, before ('pre') or after ('post') the workout. Doesn't count as a workout day.
+  if (t.kind === 'workout' && extra.stretch) {
+    if (!['pre', 'post'].includes(extra.stretch)) throw bad('Pick pre or post workout');
+    clean.stretch = extra.stretch;
+    storedValue = 1;
+  }
+  // gym cardio: machine name (label) + an amount in minutes or a count
+  if (t.kind === 'workout' && extra.cardio && !clean.stretch) {
     const amount = Number(extra.amount), unit = extra.unit;
     if (!Number.isFinite(amount) || amount <= 0 || amount > 100000) throw bad('Enter how long or how many');
     if (!['min', 'count'].includes(unit)) throw bad('Pick minutes or count');
@@ -584,7 +590,7 @@ route('POST', '/api/entries', (req, res, u, b) => {
     storedValue = 1;
   }
   // gym: each set can have its own reps and weight
-  if (t.kind === 'workout' && !clean.cardio && Array.isArray(extra.setList)) {
+  if (t.kind === 'workout' && !clean.cardio && !clean.stretch && Array.isArray(extra.setList)) {
     const list = extra.setList.slice(0, 40).map((s) => ({ reps: Math.round(Number(s?.reps)), weight: s?.weight === '' || s?.weight == null ? 0 : Number(s.weight) }));
     if (!list.length) throw bad('Add at least one set');
     for (const s of list) {
@@ -601,7 +607,7 @@ route('POST', '/api/entries', (req, res, u, b) => {
   const info = db.prepare('INSERT INTO entries(user_id,tracker_id,date,value,label,extra) VALUES (?,?,?,?,?,?)')
     .run(u.id, t.id, b.date, storedValue, label, JSON.stringify(clean));
   // remember new option automatically
-  if (label && !clean.cardio && ['expense', 'workout', 'learning'].includes(t.kind) && !t.options.some((o) => o.toLowerCase() === label.toLowerCase())) {
+  if (label && !clean.cardio && !clean.stretch && ['expense', 'workout', 'learning'].includes(t.kind) && !t.options.some((o) => o.toLowerCase() === label.toLowerCase())) {
     db.prepare('UPDATE trackers SET options=? WHERE id=?').run(JSON.stringify(jsonArr([...t.options, label])), t.id);
   }
   return { entry: rowEntry(db.prepare('SELECT * FROM entries WHERE id=?').get(Number(info.lastInsertRowid))) };
@@ -665,7 +671,7 @@ function dueTrackers(userId, date, min, window) {
     if (t.kind === 'workout' && !isWorkoutDay(mask, date)) return false; // no gym reminders on rest days
     const d = min - toMin(t.schedule_time);
     if (d < 0 || d >= window) return false;
-    return !db.prepare('SELECT 1 FROM entries WHERE tracker_id=? AND date=? LIMIT 1').get(t.id, date);
+    return !db.prepare("SELECT 1 FROM entries WHERE tracker_id=? AND date=? AND json_extract(extra,'$.stretch') IS NULL LIMIT 1").get(t.id, date);
   });
 }
 
