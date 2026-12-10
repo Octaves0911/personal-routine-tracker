@@ -103,7 +103,7 @@ function seg(options, value, onChange) {
 
 // chip picker with inline "+ New"
 function picker(options, selected, newText, onChange, subFn) {
-  let sel = selected || '', adding = false;
+  let sel = selected || '', adding = false, pending = null;
   const opts = [...options];
   const box = h('div', { class: 'chips' });
   const draw = () => {
@@ -117,9 +117,10 @@ function picker(options, selected, newText, onChange, subFn) {
       box.append(h('button', { type: 'button', class: 'chip add', onclick: () => { adding = true; draw(); box.querySelector('input').focus(); } }, newText));
     } else {
       const inp = h('input', { type: 'text', maxlength: '40', placeholder: 'Name…', style: 'flex:1;min-width:140px' });
+      pending = inp;
       const commit = () => {
         const v = inp.value.trim();
-        adding = false;
+        adding = false; pending = null;
         if (v) { const ex = opts.find((o) => o.toLowerCase() === v.toLowerCase()); if (!ex) opts.push(v); sel = ex || v; onChange && onChange(sel); }
         draw();
       };
@@ -128,7 +129,9 @@ function picker(options, selected, newText, onChange, subFn) {
     }
   };
   draw();
-  return { node: box, get: () => sel, set: (v) => { sel = v; draw(); } };
+  // a name typed in the "new" box but not yet confirmed with Add still counts when the form is saved
+  const get = () => { if (adding && pending && pending.value.trim()) { const v = pending.value.trim(), ex = opts.find((o) => o.toLowerCase() === v.toLowerCase()); if (!ex) opts.push(v); sel = ex || v; adding = false; pending = null; draw(); onChange && onChange(sel); } return sel; };
+  return { node: box, get, set: (v) => { sel = v; draw(); } };
 }
 
 // ---------- auth ----------
@@ -560,7 +563,8 @@ function openLog(t) {
   const title = `${t.icon} Log ${t.name.toLowerCase()}`;
   openSheet(title, (body, close) => {
     const err = h('div', { class: 'err' });
-    const save = async (payload, msg) => { err.textContent = ''; const ok = await addEntry({ tracker_id: t.id, date: state.date, ...payload }, msg); if (ok) close(); else err.textContent = 'Could not save — check the values.'; };
+    let saving = false;
+    const save = async (payload, msg) => { if (saving) return; saving = true; err.textContent = ''; const ok = await addEntry({ tracker_id: t.id, date: state.date, ...payload }, msg); if (ok) close(); else { saving = false; err.textContent = 'Could not save — check the values.'; } };
     const noteInp = h('input', { type: 'text', maxlength: '200', placeholder: 'Optional note' });
     const field = (label, ...c) => h('label', { class: 'field' }, h('span', {}, label), ...c);
 
