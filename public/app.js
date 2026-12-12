@@ -294,22 +294,39 @@ function overallStreakCard() {
 // ---------- expense category budgets ----------
 const monthStart = (s) => s.slice(0, 8) + '01';
 const monthEnd = (s) => { const d = parseD(monthStart(s)); d.setMonth(d.getMonth() + 1); d.setDate(0); return ymd(d); };
+// ---- money months: calendar months until the user closes one, then they run from salary day to salary day ----
+const FAR = '9999-12-31';
+state.cycleEnds = [];
+function cycleOf(date) {
+  const E = state.cycleEnds || [];
+  const i = E.findIndex((e) => e >= date);
+  if (i >= 0) {
+    const start = i > 0 ? addDays(E[i - 1], 1) : monthStart(E[i]);
+    if (date >= start) return { start, end: E[i] };
+    return { start: monthStart(date), end: monthEnd(date) }; // before the first closed month: plain calendar months
+  }
+  if (!E.length) return { start: monthStart(date), end: monthEnd(date) };
+  return { start: addDays(E[E.length - 1], 1), end: null }; // the open month, runs until you close it
+}
+const cycleHas = (c, d) => d >= c.start && d <= (c.end || FAR);
+const prevCycle = (c) => cycleOf(addDays(c.start, -1));
+const nextCycle = (c) => (c.end ? cycleOf(addDays(c.end, 1)) : null);
 function periodRange(period, date) {
   if (period === 'day') return [date, date];
   if (period === 'week') { const w = weekStart(date); return [w, addDays(w, 6)]; }
-  return [monthStart(date), monthEnd(date)];
+  const c = cycleOf(date); return [c.start, c.end || FAR];
 }
 const PERIOD_LABEL = { day: 'day', week: 'week', month: 'month' };
 const PERIOD_SHORT = { day: '/day', week: '/wk', month: '/mo' };
 
 // loads budgets + enough spending history (for the month around state.date) for every money tracker that has budgets
 async function loadBudgets(date = state.date) {
-  const g = await api('GET', '/api/cat-goals');
-  state.catGoals = g.goals;
+  const [g, cy] = await Promise.all([api('GET', '/api/cat-goals'), api('GET', '/api/cycles')]);
+  state.catGoals = g.goals; state.cycleEnds = cy.ends;
   state.expEntries = {};
-  const ids = [...new Set(g.goals.map((x) => x.tracker_id))];
+  const c = cycleOf(date), ids = [...new Set(g.goals.map((x) => x.tracker_id))];
   await Promise.all(ids.map(async (id) => {
-    const r = await api('GET', `/api/entries?from=${addDays(monthStart(date), -7)}&to=${addDays(monthEnd(date), 7)}&tracker=${id}`);
+    const r = await api('GET', `/api/entries?from=${addDays(c.start, -7)}&to=${c.end ? addDays(c.end, 7) : addDays(todayS(), 7)}&tracker=${id}`);
     state.expEntries[id] = r.entries;
   }));
 }
@@ -951,56 +968,68 @@ const daysInMonth = (m) => parseD(monthEnd(m + '-01')).getDate();
 const monthsBetween = (a, b) => (Number(b.slice(0, 4)) - Number(a.slice(0, 4))) * 12 + (Number(b.slice(5, 7)) - Number(a.slice(5, 7)));
 const fixedActive = (f, m) => f.start_month <= m && (!f.end_month || m <= f.end_month);
 const ordinal = (n) => n + (['th', 'st', 'nd', 'rd'][(n % 100 >> 3) ^ 1 && n % 10 < 4 ? n % 10 : 0]);
-state.month = monthStart(todayS());
-const moneyLogDate = () => (ymOf(state.month) === ymOf(todayS()) ? todayS() : monthEnd(state.month));
+state.cycDate = todayS(); // any day inside the money month being viewed
+const plusMonth = (d0) => { const d = parseD(d0), day = d.getDate(); d.setMonth(d.getMonth() + 1); if (d.getDate() !== day) d.setDate(0); return ymd(d); };
+const moneyCycle = () => cycleOf(state.cycDate);
+const moneyLogDate = () => { const c = moneyCycle(); return cycleHas(c, todayS()) ? todayS() : (c.end || todayS()); };
+function cycleLabel(c) {
+  if (c.start === monthStart(c.start) && c.end === monthEnd(c.start)) return monthLabel(c.start);
+  const f = (d, y) => parseD(d).toLocaleDateString(undefined, y ? { day: 'numeric', month: 'short', year: 'numeric' } : { day: 'numeric', month: 'short' });
+  return `${f(c.start)} – ${c.end ? f(c.end, true) : 'today'}`;
+}
+const cycleShort = (c) => parseD(c.start).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 
-// a fixed expense counts as paid once its due day has arrived
-function fixedStatus(f, m) {
-  const thisM = ymOf(todayS());
-  if (m < thisM) return { paid: true, label: 'Paid' };
-  if (m > thisM) return { paid: false, label: 'Upcoming' };
-  const d = Math.min(f.day, daysInMonth(m)) - Number(todayS().slice(8));
-  if (d <= 0) return { paid: true, label: 'Paid' };
-  return { paid: false, label: d === 1 ? 'Due tomorrow' : `Due in ${d} days` };
+// when each fixed payment falls due inside a money month (an open month is projected one month ahead)
+function fixedDues(f, c) {
+  const to = c.end || (() => { const e = addDays(plusMonth(c.start), -1); return e > todayS() ? e : todayS(); })();
+  const out = [];
+  for (let m = monthStart(c.start); m <= to; m = addMonths(m, 1)) {
+    const ym = ymOf(m), due = `${ym}-${pad(Math.min(f.day, daysInMonth(ym)))}`;
+    if (due >= c.start && due <= to && fixedActive(f, ym)) out.push({ date: due, paid: due <= todayS() });
+  }
+  return out;
 }
 
-function monthTotals(m, income, entries, fixed) {
-  const inc = sum(income.filter((i) => i.date.startsWith(m)).map((i) => i.amount));
-  const variable = sum(entries.filter((e) => e.date.startsWith(m)).map((e) => e.value));
-  const act = fixed.filter((f) => fixedActive(f, m));
-  const paid = act.filter((f) => fixedStatus(f, m).paid);
-  const sip = sum(paid.filter((f) => f.type === 'sip').map((f) => f.amount));
-  const fixedExp = sum(paid.filter((f) => f.type !== 'sip').map((f) => f.amount));
-  const upcoming = sum(act.filter((f) => !fixedStatus(f, m).paid).map((f) => f.amount));
+function cycleTotals(c, income, entries, fixed) {
+  const b = c.end || FAR, inR = (d) => d >= c.start && d <= b;
+  const inc = sum(income.filter((i) => inR(i.date)).map((i) => i.amount));
+  const variable = sum(entries.filter((e) => inR(e.date)).map((e) => e.value));
+  const dues = fixed.flatMap((f) => fixedDues(f, c).map((d) => ({ f, ...d })));
+  const paid = dues.filter((d) => d.paid);
+  const sip = sum(paid.filter((d) => d.f.type === 'sip').map((d) => d.f.amount));
+  const fixedExp = sum(paid.filter((d) => d.f.type !== 'sip').map((d) => d.f.amount));
+  const upcoming = sum(dues.filter((d) => !d.paid).map((d) => d.f.amount));
   const spent = variable + fixedExp;
-  return { inc, variable, fixedExp, sip, upcoming, spent, balance: inc - spent - sip, committed: sum(act.map((f) => f.amount)) };
+  return { inc, variable, fixedExp, sip, upcoming, spent, balance: inc - spent - sip, committed: sum(dues.map((d) => d.f.amount)) };
 }
 
 async function viewMoney() {
-  const [t, f] = await Promise.all([api('GET', '/api/trackers'), api('GET', '/api/fixed')]);
-  state.trackers = t.trackers; state.fixed = f.fixed;
+  const [t, f, cy] = await Promise.all([api('GET', '/api/trackers'), api('GET', '/api/fixed'), api('GET', '/api/cycles')]);
+  state.trackers = t.trackers; state.fixed = f.fixed; state.cycleEnds = cy.ends;
   const et = state.trackers.find((x) => x.kind === 'expense');
-  const first = addMonths(state.month, -5), last = monthEnd(state.month);
+  const c = moneyCycle();
+  let first = c; for (let i = 0; i < 5; i++) first = prevCycle(first); // enough history for the trend chart
+  const to = c.end || todayS(), from = first.start;
   const [inc, ent] = await Promise.all([
-    api('GET', `/api/income?from=${first}&to=${last}`),
-    et ? api('GET', `/api/entries?from=${first}&to=${last}&tracker=${et.id}`) : { entries: [] },
+    api('GET', `/api/income?from=${from}&to=${to}`),
+    et ? api('GET', `/api/entries?from=${from}&to=${to}&tracker=${et.id}`) : { entries: [] },
   ]);
   await loadBudgets(moneyLogDate());
   drawMoney(et, inc.income, ent.entries);
 }
 
 function drawMoney(et, income, entries) {
-  const m = ymOf(state.month), isCur = m === ymOf(todayS());
-  const T = monthTotals(m, income, entries, state.fixed);
+  const c = moneyCycle(), isCur = cycleHas(c, todayS());
+  const T = cycleTotals(c, income, entries, state.fixed);
   const money = (n) => cur() + num(n);
   const shell = h('div', { class: 'shell' });
 
   shell.append(h('div', { class: 'top' }, h('div', {}, h('h1', {}, '💰 Money'), h('div', { class: 'sub' }, 'Income, expenses & fixed payments')),
     h('button', { class: 'btn sm', onclick: () => incomeSheet() }, '+ Income')));
   shell.append(h('div', { class: 'datebar' },
-    h('button', { 'aria-label': 'Previous month', onclick: () => { state.month = addMonths(state.month, -1); viewMoney(); } }, '‹'),
-    h('div', { class: 'd' }, monthLabel(state.month), h('small', {}, isCur ? 'This month' : '')),
-    h('button', { 'aria-label': 'Next month', disabled: isCur, onclick: () => { state.month = addMonths(state.month, 1); viewMoney(); } }, '›')));
+    h('button', { 'aria-label': 'Previous month', onclick: () => { state.cycDate = prevCycle(c).start; viewMoney(); } }, '‹'),
+    h('div', { class: 'd' }, cycleLabel(c), h('small', {}, isCur ? 'Current month' : c.end ? `${diffDays(c.start, c.end) + 1} days` : '')),
+    h('button', { 'aria-label': 'Next month', disabled: isCur || !c.end, onclick: () => { state.cycDate = nextCycle(c).start; viewMoney(); } }, '›')));
 
   // summary
   const outflow = T.spent + T.sip;
@@ -1018,31 +1047,46 @@ function drawMoney(et, income, entries) {
       h('div', {}, h('small', {}, 'Invested (SIP)'), h('b', {}, money(T.sip))),
       h('div', {}, h('small', {}, 'Fixed to come'), h('b', {}, money(T.upcoming))))));
 
+  // close the month (e.g. when salary arrives) and start the next one
+  if (isCur) {
+    shell.append(h('div', { class: 'card closecard' }, h('div', { class: 'row' },
+      h('div', { class: 'grow' }, h('div', { class: 'name', style: 'font-size:16px' }, 'Salary received?'), h('div', { class: 'val' }, 'Close this month and start a fresh one — your budgets and totals reset.')),
+      h('button', { class: 'btn sm', onclick: () => closeMonthSheet(c) }, 'Close month')),
+      state.cycleEnds.length > 0 && h('button', { class: 'btn ghost sm', style: 'margin-top:8px', onclick: async () => {
+        if (!confirm('Reopen the previous month? The month you closed will continue and this one merges back into it.')) return;
+        try { await api('DELETE', '/api/cycles/last'); state.cycDate = todayS(); toast('Previous month reopened'); viewMoney(); } catch (x) { toast(x.message, true); }
+      } }, '↩ Undo last close')));
+  }
+
   // income
-  const monthInc = income.filter((i) => i.date.startsWith(m));
+  const monthInc = income.filter((i) => cycleHas(c, i.date));
   shell.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:4px' }, h('h2', { class: 'grow', style: 'margin:0' }, 'Income'), monthInc.length > 0 && h('span', { class: 'badge met' }, money(T.inc))),
     monthInc.length ? [...monthInc].reverse().map((i) => h('div', { class: 'entry' }, h('div', { class: 'ico', style: 'width:34px;height:34px;font-size:17px;border-radius:10px' }, '💵'),
       h('div', { class: 'grow' }, h('div', { class: 't' }, `${money(i.amount)}${i.source ? ' · ' + i.source : ''}`), h('div', { class: 'n' }, parseD(i.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + (i.note ? ' · ' + i.note : ''))),
       h('button', { class: 'icon-btn', 'aria-label': 'Delete income', onclick: async () => { if (!confirm('Delete this income entry?')) return; try { await api('DELETE', '/api/income/' + i.id); toast('Deleted'); viewMoney(); } catch (x) { toast(x.message, true); } } }, '🗑')))
-      : h('div', { class: 'empty' }, 'No income added for this month.'),
+      : h('div', { class: 'empty' }, 'No income added for this month yet.'),
     h('button', { class: 'btn block', style: 'margin-top:10px', onclick: () => incomeSheet() }, '+ Add income')));
 
   // fixed monthly
   const fx = state.fixed;
-  shell.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:4px' }, h('h2', { class: 'grow', style: 'margin:0' }, 'Fixed monthly payments'), T.committed > 0 && h('span', { class: 'badge' }, `${money(T.committed)}/mo`)),
+  shell.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:4px' }, h('h2', { class: 'grow', style: 'margin:0' }, 'Fixed monthly payments'), T.committed > 0 && h('span', { class: 'badge' }, `${money(T.committed)} this month`)),
     fx.length ? fx.map((f) => {
-      const [icon] = FIXED_META[f.type], active = fixedActive(f, m), st = fixedStatus(f, m);
+      const [icon] = FIXED_META[f.type], dues = fixedDues(f, c), d0 = dues[0], active = dues.length > 0;
       let extra = '';
-      if (f.end_month) { const total = monthsBetween(f.start_month, f.end_month) + 1; if (active) extra = ` · ${monthsBetween(f.start_month, m) + 1}/${total} months`; }
+      if (f.end_month && active) { const total = monthsBetween(f.start_month, f.end_month) + 1; extra = ` · ${monthsBetween(f.start_month, ymOf(d0.date)) + 1}/${total} months`; }
+      let note = `Due on the ${ordinal(f.day)}${extra}`, badge = null;
+      if (active) {
+        if (d0.paid) badge = h('span', { class: 'badge met' }, 'Paid ✓');
+        else { const n = diffDays(todayS(), d0.date); badge = h('span', { class: 'badge' }, n === 1 ? 'Due tomorrow' : `Due in ${n} days`); }
+      } else note += f.end_month && f.end_month < ymOf(c.start) ? ' · ended' : f.start_month > ymOf(c.end || todayS()) ? ' · starts ' + monthLabel(f.start_month + '-01') : ' · not due in this month';
       return h('div', { class: 'entry', style: 'cursor:pointer;' + (active ? '' : 'opacity:.5'), onclick: () => fixedSheet(f) },
         h('div', { class: 'ico', style: 'width:38px;height:38px;font-size:19px;border-radius:11px' }, icon),
-        h('div', { class: 'grow' }, h('div', { class: 't' }, h('b', {}, f.name), ` · ${money(f.amount)}`), h('div', { class: 'n' }, `Due on the ${ordinal(f.day)}${extra}${active ? '' : f.start_month > m ? ' · starts ' + monthLabel(f.start_month + '-01') : ' · ended'}`)),
-        active && h('span', { class: 'badge ' + (st.paid ? 'met' : '') }, st.paid ? 'Paid ✓' : st.label));
+        h('div', { class: 'grow' }, h('div', { class: 't' }, h('b', {}, f.name), ` · ${money(f.amount)}`), h('div', { class: 'n' }, note)), badge);
     }) : h('div', { class: 'empty' }, 'Add rent, SIP, EMIs and other payments that repeat every month. They’re counted automatically on their due date.'),
     h('button', { class: 'btn sec block', style: 'margin-top:10px', onclick: () => fixedSheet(null) }, '+ Add fixed payment')));
 
   // variable expenses
-  const monthExp = entries.filter((e) => e.date.startsWith(m));
+  const monthExp = entries.filter((e) => cycleHas(c, e.date));
   const expCard = h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:4px' }, h('h2', { class: 'grow', style: 'margin:0' }, 'Expenses'), monthExp.length > 0 && h('span', { class: 'badge' }, money(T.variable))));
   if (!et) expCard.append(h('div', { class: 'empty' }, 'No expense tracker found. Create a “Money” tracker in the Trackers tab.'));
   else {
@@ -1055,15 +1099,15 @@ function drawMoney(et, income, entries) {
       expCard.append(h('h3', { class: 's' }, 'Transactions'), ...shown.map((e) => entryRowDated(e)),
         rows.length > 8 && h('button', { class: 'btn sec sm block', style: 'margin-top:8px', onclick: () => { state.moneyAll = !state.moneyAll; viewMoney(); } }, state.moneyAll ? 'Show less' : `Show all ${rows.length}`));
     } else {
-      expCard.append(h('div', { class: 'empty' }, 'No expenses logged this month.'));
+      expCard.append(h('div', { class: 'empty' }, 'No expenses logged this month yet.'));
       const bl = budgetList(et, state.expEntries?.[et.id], moneyLogDate()); if (bl) expCard.append(bl);
     }
   }
   shell.append(expCard);
 
-  // 6-month trend
-  const months = Array.from({ length: 6 }, (_, i) => ymOf(addMonths(state.month, i - 5)));
-  const tot = months.map((mm) => ({ mm, ...monthTotals(mm, income, entries, state.fixed) }));
+  // last 6 money months
+  const cyc = [c]; for (let i = 0; i < 5; i++) cyc.unshift(prevCycle(cyc[0]));
+  const tot = cyc.map((cc) => ({ cc, ...cycleTotals(cc, income, entries, state.fixed) }));
   if (tot.some((x) => x.inc || x.spent || x.sip)) {
     const W = 320, H = 130, max = Math.max(...tot.map((x) => Math.max(x.inc, x.spent + x.sip)), 1) * 1.08, bw = W / tot.length;
     let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Income versus spending, last 6 months">`;
@@ -1072,7 +1116,7 @@ function drawMoney(et, income, entries) {
       const hi = (x.inc / max) * (H - 36), ho = ((x.spent + x.sip) / max) * (H - 36);
       s += `<rect class="b-met" x="${bx.toFixed(1)}" y="${(base - hi).toFixed(1)}" width="${w.toFixed(1)}" height="${Math.max(x.inc ? 2 : 0, hi).toFixed(1)}" rx="3"/>`;
       s += `<rect class="${x.spent + x.sip > x.inc ? 'b-miss' : 'b-pend'}" x="${(bx + w + 3).toFixed(1)}" y="${(base - ho).toFixed(1)}" width="${w.toFixed(1)}" height="${Math.max(x.spent + x.sip ? 2 : 0, ho).toFixed(1)}" rx="3"/>`;
-      s += `<text x="${(bx + w + 1.5).toFixed(1)}" y="${H - 6}" text-anchor="middle">${monthLabel(x.mm + '-01', true)}</text>`;
+      s += `<text x="${(bx + w + 1.5).toFixed(1)}" y="${H - 6}" text-anchor="middle">${cycleShort(x.cc)}</text>`;
     });
     const wrap = document.createElement('div'); wrap.innerHTML = s + '</svg>';
     shell.append(h('div', { class: 'card' }, h('h2', {}, 'Income vs spending'), wrap.firstChild,
@@ -1090,6 +1134,20 @@ function entryRowDated(e) {
     h('button', { class: 'icon-btn', 'aria-label': 'Delete expense', onclick: async () => { if (!confirm('Delete this expense?')) return; try { await api('DELETE', '/api/entries/' + e.id); toast('Deleted'); viewMoney(); } catch (x) { toast(x.message, true); } } }, '🗑'));
 }
 
+function closeMonthSheet(c) {
+  openSheet('✅ Close this month', (body, close) => {
+    const start = h('input', { type: 'date', value: todayS(), min: addDays(c.start, 1), max: todayS() });
+    const err = h('div', { class: 'err' });
+    body.append(h('p', { class: 'note', style: 'margin-bottom:12px' }, `Your current month began on ${parseD(c.start).toLocaleDateString(undefined, { day: 'numeric', month: 'long' })}. Closing it locks in its totals under that period and starts a new month on the day you pick — usually the day your salary arrived. Expenses and income dated from that day on go into the new month.`),
+      h('label', { class: 'field' }, h('span', {}, 'New month starts on'), start), err,
+      h('button', { class: 'btn block', onclick: async (ev) => {
+        ev.target.disabled = true; err.textContent = '';
+        try { await api('POST', '/api/cycles/close', { start_date: start.value }); close(); state.cycDate = start.value; toast('New month started ✓'); viewMoney(); }
+        catch (e) { err.textContent = e.message; ev.target.disabled = false; }
+      } }, 'Close month & start new'));
+  });
+}
+
 function incomeSheet() {
   openSheet('💵 Add income', (body, close) => {
     const amt = h('input', { type: 'number', inputmode: 'decimal', step: 'any', min: '0', placeholder: '0.00', style: 'font-size:22px;font-weight:700' });
@@ -1105,7 +1163,7 @@ function incomeSheet() {
         try {
           await api('POST', '/api/income', { amount: Number(amt.value), source: pk.get(), date: date.value, note: note.value });
           close(); toast('Income added ✓');
-          state.month = monthStart(date.value); viewMoney();
+          state.cycDate = date.value; viewMoney();
         } catch (e) { err.textContent = e.message; ev.target.disabled = false; }
       } }, 'Add income'));
     setTimeout(() => amt.focus(), 120);

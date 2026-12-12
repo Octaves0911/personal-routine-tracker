@@ -93,6 +93,11 @@ CREATE TABLE IF NOT EXISTS income(
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_income_user_date ON income(user_id, date);
+CREATE TABLE IF NOT EXISTS money_cycles(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  end_date TEXT NOT NULL,
+  PRIMARY KEY(user_id, end_date)
+);
 CREATE TABLE IF NOT EXISTS fixed_expenses(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -365,6 +370,31 @@ route('GET', '/api/entries', (req, res, u, b, p, q) => {
     ? db.prepare('SELECT * FROM entries WHERE user_id=? AND tracker_id=? AND date>=? AND date<=? ORDER BY date,id').all(u.id, Number(tid), from, to)
     : db.prepare('SELECT * FROM entries WHERE user_id=? AND date>=? AND date<=? ORDER BY date,id').all(u.id, from, to);
   return { entries: rows.map(rowEntry) };
+});
+
+// ---------- money months ("close this month, start the next") ----------
+// A user closes the current money month whenever they like (e.g. when salary arrives). Each close stores the last day of
+// the month that just ended; the next month starts the day after.
+route('GET', '/api/cycles', (req, res, u) =>
+  ({ ends: db.prepare('SELECT end_date FROM money_cycles WHERE user_id=? ORDER BY end_date').all(u.id).map((r) => r.end_date) }));
+
+route('POST', '/api/cycles/close', (req, res, u, b) => {
+  if (!DATE_RE.test(b.start_date || '')) throw bad('Pick the day the new month starts');
+  const today = new Date(), p = (n) => String(n).padStart(2, '0');
+  const todayS = `${today.getFullYear()}-${p(today.getMonth() + 1)}-${p(today.getDate())}`;
+  if (b.start_date > addD(todayS, 1)) throw bad('The new month can’t start in the future');
+  const end = addD(b.start_date, -1);
+  const last = db.prepare('SELECT MAX(end_date) m FROM money_cycles WHERE user_id=?').get(u.id).m;
+  if (last && end <= last) throw bad('That day is inside a month you already closed');
+  db.prepare('INSERT INTO money_cycles(user_id,end_date) VALUES (?,?)').run(u.id, end);
+  return { ok: true, end };
+});
+
+route('DELETE', '/api/cycles/last', (req, res, u) => {
+  const last = db.prepare('SELECT MAX(end_date) m FROM money_cycles WHERE user_id=?').get(u.id).m;
+  if (!last) throw bad('Nothing to undo');
+  db.prepare('DELETE FROM money_cycles WHERE user_id=? AND end_date=?').run(u.id, last);
+  return { ok: true };
 });
 
 // ---------- income ----------
