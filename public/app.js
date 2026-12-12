@@ -119,7 +119,7 @@ function picker(options, selected, newText, onChange, subFn, searchable) {
     if (needle && shown.length === (sel ? 1 : 0)) box.append(h('span', { class: 'note', style: 'padding:6px 2px' }, `No other saved match for “${q.trim()}”.`));
     shown.forEach((o) => {
       const sub = subFn ? subFn(o) : null;
-      box.append(h('button', { type: 'button', class: 'chip' + (o === sel ? ' on' : '') + (sub ? ' two-line' : ''), onclick: () => { sel = o; draw(); onChange && onChange(o); } },
+      box.append(h('button', { type: 'button', class: 'chip' + (o === sel ? ' on' : '') + (sub ? ' two-line' : ''), onclick: () => { sel = o; adding = false; pending = null; draw(); onChange && onChange(o); } },
         o, sub && h('small', { class: sub.cls || '' }, sub.text)));
     });
     if (!adding) {
@@ -372,6 +372,7 @@ function budgetsSheet(t, onDone) {
       h('button', { class: 'btn block', onclick: async (ev) => {
         ev.target.disabled = true; err.textContent = '';
         try {
+          addCat(); // a name typed but not yet confirmed with Add still counts
           for (const [c, r] of rows) goals.set(c, { amount: r.amt.value, period: r.per.value });
           if (JSON.stringify(cats) !== JSON.stringify(origCats)) await api('PUT', '/api/trackers/' + t.id, { options: cats });
           const names = new Set([...origCats, ...cats].map((c) => c.toLowerCase()));
